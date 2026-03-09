@@ -1,0 +1,35 @@
+<mujoco model="single_leg_mjspec">
+  <compiler angle="radian"/>
+
+  <option integrator="RK4"/>
+
+  <visual>
+    <global offwidth="1280" offheight="720"/>
+    <headlight ambient="0.4 0.4 0.4" diffuse="0.8 0.8 0.8" specular="0.2 0.2 0.2"/>
+  </visual>
+
+  <worldbody>
+    <geom name="ground" size="5 5 0.1" type="plane" friction="1 0.1 0.1" rgba="0.9 0.9 0.9 1"/>
+    <camera name="side_cam" pos="3 0 0.3" quat="-0.5 -0.5 0.5 0.5"/>
+    <light name="top_light" pos="0 0 2" dir="0 0 -1" diffuse="0.9 0.9 0.9" specular="0.2 0.2 0.2"/>
+    <body name="root" pos="0 0 0.65">
+      <joint name="root_tx" pos="0 0 0" axis="1 0 0" type="slide"/>
+      <joint name="root_tz" pos="0 0 0" axis="0 0 1" type="slide"/>
+      <geom name="root_geom" size="0.08" mass="4.5" rgba="0.8 0.2 0.2 1"/>
+      <body name="thigh">
+        <joint name="joint_0" pos="0 0 0" axis="0 1 0" limited="true" range="-2.094 2.094" armature="0.012" damping="0.396"/>
+        <geom name="geom_0" size="0.05 0.125" pos="0 0 -0.125" type="capsule" friction="1 0.1 0.1" mass="2.1" rgba="0.2 0.6 1 1"/>
+        <body name="calf" pos="0 0 -0.25">
+          <joint name="joint_1" pos="0 0 0" axis="0 1 0" limited="true" range="-2.094 2.094" armature="0.012" damping="0.396"/>
+          <geom name="geom_1" size="0.05 0.125" pos="0 0 -0.125" type="capsule" friction="1 0.1 0.1" mass="1.2" rgba="0.3 0.75 1 1"/>
+          <geom name="foot_sphere" size="0.08" pos="0 0 -0.25" friction="1 0.1 0.1" mass="0" rgba="0.1 0.1 0.1 1"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="mtr_0" joint="joint_0" kp="30.0" gear="1" ctrllimited="true" ctrlrange="-2.094 2.094" forcelimited="true" forcerange="-60.0 60.0"/>
+    <position name="mtr_1" joint="joint_1" kp="30.0" gear="1" ctrllimited="true" ctrlrange="-2.094 2.094" forcelimited="true" forcerange="-60.0 60.0"/>
+  </actuator>
+
+</mujoco>
