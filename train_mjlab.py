@@ -40,6 +40,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--timesteps",   type=int,   default=5_000_000, help="Total env steps")
     p.add_argument("--device",      type=str,   default="cuda:0",  help="Torch device")
     p.add_argument("--seed",        type=int,   default=42)
+    p.add_argument("--eval_episodes", type=int, default=10,
+                   help="Rollouts for eval (total samples = eval_episodes x num_envs)")
+    p.add_argument("--no_render",   action="store_true",
+                   help="Skip auto-render after training")
     p.add_argument("--eval_only",   action="store_true", help="Skip training, only render")
     p.add_argument("--checkpoint",  type=str,   default=None, help="Path to .pt checkpoint")
     return p
@@ -55,6 +59,7 @@ def train_single(args):
         params,
         total_timesteps = args.timesteps,
         num_envs        = args.num_envs,
+        eval_episodes   = args.eval_episodes,
         device          = args.device,
         seed            = args.seed,
         log_dir         = "runs_mjlab",
@@ -63,6 +68,29 @@ def train_single(args):
     dt = time.time() - t0
     print(f"\n✅  Done!  Score = {score:.2f}  |  Time = {dt/60:.1f} min")
     return score
+
+
+def auto_render_after_training(args, L: float):
+    """Find the latest artifact for this L and render it."""
+    import glob
+    from render import render_one, find_latest_checkpoint
+    pattern = f"runs_mjlab/artifacts/L{L:.3f}_*"
+    candidates = sorted(glob.glob(pattern))
+    if not candidates:
+        print(f"  [render] No artifact found for L={L:.3f}, skipping.")
+        return
+    artifact_dir = Path(candidates[-1])   # latest by name sort
+    xml_path  = str(artifact_dir / "model.xml")
+    ckpt_path = find_latest_checkpoint(artifact_dir)
+    out_path  = f"render_L{L:.3f}.mp4"
+    print(f"\n🎬  Auto-rendering {artifact_dir}")
+    render_one(
+        xml_path   = xml_path,
+        ckpt_path  = ckpt_path,
+        out_path   = out_path,
+        steps      = 500,
+        device     = args.device,
+    )
 
 
 def render_checkpoint(args):
@@ -136,6 +164,8 @@ def main():
         render_checkpoint(args)
     else:
         train_single(args)
+        if not args.no_render:
+            auto_render_after_training(args, round(args.link_length, 3))
 
 
 if __name__ == "__main__":

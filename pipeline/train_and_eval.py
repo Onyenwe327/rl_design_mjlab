@@ -19,13 +19,9 @@ Config schema (from rsl_rl/runners/on_policy_runner.py + ppo.py):
 
 from __future__ import annotations
 
-import contextlib
-import io
 import json
-import os
 import random
 import shutil
-import sys
 import tempfile
 import time
 import traceback
@@ -37,29 +33,15 @@ import torch
 from tensordict import TensorDict
 
 from rsl_rl.runners import OnPolicyRunner
+from torch.utils.tensorboard import SummaryWriter
 
+import sys
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from pipeline.xml_builder import build_xml_from_params
 from leg_env_mjlab import make_single_leg_env, SingleLegEnv
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 0.  Stdout suppression  (silences RSL-RL iteration tables during GA)
-# ─────────────────────────────────────────────────────────────────────────────
-
-@contextlib.contextmanager
-def _silence_stdout():
-    """Redirect stdout to /dev/null for the duration of the block."""
-    old_stdout = sys.stdout
-    sys.stdout = open(os.devnull, "w")
-    try:
-        yield
-    finally:
-        sys.stdout.close()
-        sys.stdout = old_stdout
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -80,9 +62,12 @@ class MjlabVecEnvWrapper:
 
     cfg: dict  # required by RSL-RL runner
 
-    def __init__(self, env: SingleLegEnv):
-        self._env = env
-        self.cfg  = {}   # RSL-RL Logger accesses env.cfg
+    def __init__(self, env: SingleLegEnv, tb_writer: "SummaryWriter | None" = None):
+        self._env       = env
+        self.cfg        = {}   # RSL-RL Logger accesses env.cfg
+        self._writer    = tb_writer
+        self._global_step = 0
+        self._log_interval = 24   # log every N steps (= 1 policy step)
 
         # Reset once to get obs shape
         obs_dict, _ = env.reset()
@@ -103,17 +88,29 @@ class MjlabVecEnvWrapper:
     def step(self, actions: torch.Tensor):
         """
         Returns: (TensorDict, rewards, dones, extras)  — 4 values.
+        Also writes per-term reward breakdown to TensorBoard if writer is set.
         """
         obs_dict, reward, terminated, truncated, _ = self._env.step(actions)
-        done          = terminated | truncated
-        self._obs_td  = self._to_tensordict(obs_dict, self.device)
-        extras        = {"time_outs": truncated}
-        return self._obs_td, reward, done, extras
-
-    def reset(self):
-        obs_dict, extras = self._env.reset()
+        done         = terminated | truncated
         self._obs_td = self._to_tensordict(obs_dict, self.device)
-        return self._obs_td, extras
+        extras       = {"time_outs": truncated}
+
+        # ── Per-term reward logging ───────────────────────────────────────────
+        self._global_step += 1
+        if self._writer is not None and self._global_step % self._log_interval == 0:
+            terms = getattr(self._env, "_last_reward_terms", {})
+            for name, val in terms.items():
+                self._writer.add_scalar(f"Reward/{name.split('/')[-1]}", val, self._global_step)
+            # Also log z_disp and vx as diagnostics
+            d = self._env.scene.entities["robot"].data
+            self._writer.add_scalar("Diag/z_disp_mean",
+                self._env.scene.entities["robot"].data.joint_pos[:, 1].mean().item(),
+                self._global_step)
+            self._writer.add_scalar("Diag/vx_mean",
+                self._env.scene.entities["robot"].data.joint_vel[:, 0].mean().item(),
+                self._global_step)
+
+        return self._obs_td, reward, done, extras
 
     @property
     def episode_length_buf(self) -> torch.Tensor:
@@ -145,19 +142,34 @@ class MjlabVecEnvWrapper:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _make_rsl_rl_cfg(
-    max_iterations   : int,
+    max_iterations : int,
     num_steps_per_env: int,
-    log_dir          : str,
-    run_name         : str,
-    seed             : int,
+    log_dir        : str,
+    run_name       : str,
+    seed           : int,
 ) -> dict:
+    """
+    Config schema from rsl_rl/runners/on_policy_runner.py + rsl_rl/algorithms/ppo.py:
+
+    - obs_groups  : maps algo obs-sets → env TensorDict keys
+                    default_sets for PPO are "actor" and "critic"
+                    our env returns {"policy": tensor} → map both to ["policy"]
+    - actor/critic: separate top-level keys, class_name="MLPModel"
+                    init_noise_std goes inside distribution_cfg
+    - num_steps_per_env: needed at top level for RolloutStorage construction
+    """
     return {
-        "seed"             : seed,
+        "seed"            : seed,
         "num_steps_per_env": num_steps_per_env,
+        # Map algo obs-sets to env TensorDict group keys
         "obs_groups": {
             "actor"  : ["policy"],
             "critic" : ["policy"],
         },
+        # Actor network (MLPModel).
+        # Note: distribution_cfg was added in a newer version of rsl_rl than what is installed.
+        # The installed version constructs MLPModel without it; stochastic output (Gaussian noise)
+        # is added by the installed PPO internally or via a separate parameter.
         "actor": {
             "class_name"    : "MLPModel",
             "hidden_dims"   : [256, 128, 64],
@@ -166,11 +178,13 @@ def _make_rsl_rl_cfg(
             "init_noise_std": 1.0,
             "noise_std_type": "scalar",
         },
+        # Critic network (MLPModel, no distribution)
         "critic": {
-            "class_name" : "MLPModel",
-            "hidden_dims": [256, 128, 64],
-            "activation" : "elu",
+            "class_name"  : "MLPModel",
+            "hidden_dims" : [256, 128, 64],
+            "activation"  : "elu",
         },
+        # PPO algorithm
         "algorithm": {
             "class_name"            : "PPO",
             "value_loss_coef"       : 1.0,
@@ -186,7 +200,8 @@ def _make_rsl_rl_cfg(
             "desired_kl"            : 0.01,
             "max_grad_norm"         : 1.0,
         },
-        "save_interval": max(1, max_iterations // 5),
+        "save_interval"   : max(1, max_iterations // 5),
+        # Runner
         "runner": {
             "max_iterations" : max_iterations,
             "experiment_name": "single_leg",
@@ -207,15 +222,21 @@ def _evaluate_policy(
     eval_episodes : int,
     episode_length: int,
     device        : str,
-) -> float:
+) -> dict:
+    """
+    Evaluate across eval_episodes rollouts x num_envs parallel environments.
+    Total samples = eval_episodes x num_envs (e.g. 10 x 2048 = 20480).
+    Returns full statistics dict for significance reporting.
+    """
     policy = runner.get_inference_policy(device=device)
     policy.eval()
 
-    all_scores = []
+    all_ep_rewards = []
     for _ in range(eval_episodes):
-        obs_td, _ = wrapped_env.reset()
-        ep_reward = torch.zeros(wrapped_env.num_envs, device=device)
-        active    = torch.ones(wrapped_env.num_envs, dtype=torch.bool, device=device)
+        obs_dict, _ = wrapped_env._env.reset()
+        obs_td      = wrapped_env._to_tensordict(obs_dict, device)
+        ep_reward   = torch.zeros(wrapped_env.num_envs, device=device)
+        active      = torch.ones(wrapped_env.num_envs, dtype=torch.bool, device=device)
 
         for _ in range(episode_length):
             actions = policy(obs_td)
@@ -223,9 +244,17 @@ def _evaluate_policy(
             ep_reward += reward * active.float()
             active    &= ~done
 
-        all_scores.append(ep_reward.mean().item())
+        all_ep_rewards.append(ep_reward.cpu())
 
-    return float(np.mean(all_scores))
+    scores = torch.cat(all_ep_rewards)   # (eval_episodes * num_envs,)
+    return {
+        "mean"      : float(scores.mean()),
+        "std"       : float(scores.std()),
+        "min"       : float(scores.min()),
+        "max"       : float(scores.max()),
+        "median"    : float(scores.median()),
+        "n_samples" : int(scores.numel()),
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -244,7 +273,6 @@ def train_and_eval(
     num_envs        : int             = 2048,
     device          : str             = "cuda:0",
     save_artifacts  : bool            = True,
-    silent          : bool            = False,   # ← suppress RSL-RL iteration output
 ) -> float:
     t0 = time.time()
 
@@ -257,8 +285,8 @@ def train_and_eval(
     max_iterations    = max(100, total_timesteps // steps_per_iter)
 
     # Enforce 3 d.p. precision at the single canonical entry point
-    L      = round(float(params["link_length"]), 3)
-    params = {"link_length": L}
+    L        = round(float(params["link_length"]), 3)
+    params   = {"link_length": L}   # normalise the dict that gets saved
     rand_id  = random.randint(1000, 9999)
     run_tag  = f"L{L:.3f}_{rand_id}"
 
@@ -286,8 +314,6 @@ def train_and_eval(
                 device      = device,
                 link_length = L,
             )
-            wrapped = MjlabVecEnvWrapper(env)
-
             # C) Build RSL-RL runner
             tb_log_dir = str(artifact_dir / "tb")
             rsl_cfg    = _make_rsl_rl_cfg(
@@ -297,6 +323,10 @@ def train_and_eval(
                 run_name          = run_tag,
                 seed              = seed,
             )
+            # Share the same SummaryWriter as RSL-RL so all metrics go to one file
+            tb_writer = SummaryWriter(log_dir=tb_log_dir)
+            wrapped   = MjlabVecEnvWrapper(env, tb_writer=tb_writer)
+
             runner = OnPolicyRunner(
                 env       = wrapped,
                 train_cfg = rsl_cfg,
@@ -304,22 +334,26 @@ def train_and_eval(
                 device    = device,
             )
 
-            # D) Train  (optionally silenced)
-            _learn_ctx = _silence_stdout() if silent else contextlib.nullcontext()
-            with _learn_ctx:
-                runner.learn(
-                    num_learning_iterations = max_iterations,
-                    init_at_random_ep_len   = True,
-                )
+            # D) Train
+            runner.learn(
+                num_learning_iterations = max_iterations,
+                init_at_random_ep_len   = True,
+            )
 
             # E) Evaluate
-            score = _evaluate_policy(
+            eval_stats = _evaluate_policy(
                 runner         = runner,
                 wrapped_env    = wrapped,
                 eval_episodes  = eval_episodes,
                 episode_length = episode_length,
                 device         = device,
             )
+            score = eval_stats["mean"]
+            n     = eval_stats["n_samples"]
+            print(f"  [eval] n={n}  mean={score:.1f}  "
+                  f"std={eval_stats['std']:.1f}  "
+                  f"median={eval_stats['median']:.1f}  "
+                  f"[{eval_stats['min']:.1f}, {eval_stats['max']:.1f}]")
 
             # F) Save artifacts
             if save_artifacts:
@@ -328,8 +362,13 @@ def train_and_eval(
                     json.dump(params, f, indent=2)
                 runner.save(str(artifact_dir / "policy.pt"))
                 with open(artifact_dir / "metadata.json", "w") as f:
-                    json.dump({"score": float(score), "tag": run_tag}, f)
+                    json.dump({
+                    "score"     : float(score),
+                    "tag"       : run_tag,
+                    "eval_stats": eval_stats,
+                }, f, indent=2)
 
+            tb_writer.close()
             env.close()
 
         except Exception as exc:

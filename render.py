@@ -25,6 +25,10 @@ import mujoco
 import numpy as np
 import torch
 import mediapy as media
+from PIL import Image, ImageDraw, ImageFont
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -37,6 +41,108 @@ from rsl_rl.runners          import OnPolicyRunner
 # ─────────────────────────────────────────────────────────────────────────────
 # Core render function
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def _draw_overlay(frame: np.ndarray, vx: float, z_disp: float, step: int) -> np.ndarray:
+    """Draw velocity and state info onto a rendered frame."""
+    img  = Image.fromarray(frame)
+    draw = ImageDraw.Draw(img)
+
+    # Try to load a monospace font; fall back to default
+    try:
+        font      = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", 28)
+        font_sm   = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 22)
+    except Exception:
+        font    = ImageFont.load_default()
+        font_sm = font
+
+    h, w = frame.shape[:2]
+
+    # Velocity bar background
+    bar_x, bar_y, bar_w, bar_h = 30, h - 80, 400, 36
+    draw.rectangle([bar_x, bar_y, bar_x + bar_w, bar_y + bar_h],
+                   fill=(0, 0, 0, 180))
+
+    # Velocity bar fill (green = forward, red = backward)
+    max_v   = 3.0   # m/s reference scale
+    ratio   = max(0.0, min(1.0, vx / max_v))
+    color   = (50, 220, 80) if vx >= 0 else (220, 60, 60)
+    fill_w  = int(bar_w * ratio)
+    if fill_w > 0:
+        draw.rectangle([bar_x, bar_y, bar_x + fill_w, bar_y + bar_h], fill=color)
+
+    # Text labels
+    draw.text((bar_x + 6, bar_y + 4),
+              f"vx = {vx:+.3f} m/s", font=font, fill=(255, 255, 255))
+    draw.text((bar_x, bar_y - 32),
+              f"z_disp = {z_disp:+.3f} m    step = {step}", font=font_sm, fill=(220, 220, 220))
+
+    return np.array(img)
+
+
+
+def plot_rollout(log: dict, out_path: str, dt: float) -> None:
+    """
+    Plot joint positions, joint velocities, forward/vertical velocity,
+    and actions over the rollout. Saves a PNG next to the video.
+    """
+    steps  = np.arange(len(log["vx"])) * dt
+    fig, axes = plt.subplots(5, 1, figsize=(14, 17), sharex=True)
+    fig.suptitle(f"Rollout diagnostics  ({len(steps)} steps @ {1/dt:.0f} Hz)", fontsize=13)
+
+    # ── Forward & vertical velocity ───────────────────────────────────────
+    ax = axes[0]
+    ax.plot(steps, log["vx"],  label="vx (forward)",  color="tab:blue")
+    ax.plot(steps, log["vz"],  label="vz (vertical)", color="tab:orange", alpha=0.7)
+    ax.axhline(0, color="gray", lw=0.5)
+    ax.set_ylabel("Velocity (m/s)")
+    ax.legend(loc="upper left"); ax.grid(True, alpha=0.3)
+
+    # ── Z displacement ────────────────────────────────────────────────────
+    ax = axes[1]
+    ax.plot(steps, log["z_disp"], color="tab:green", label="z_disp")
+    ax.axhline(0,     color="gray",   lw=0.5)
+    ax.axhline(-0.15, color="red",    lw=1.0, ls="--", label="fall threshold")
+    ax.axhline( 0.25, color="orange", lw=1.0, ls="--", label="launch threshold")
+    ax.set_ylabel("Z displacement (m)")
+    ax.legend(loc="upper left"); ax.grid(True, alpha=0.3)
+
+    # ── Joint positions (hip & knee) ──────────────────────────────────────
+    ax = axes[2]
+    jpos = np.array(log["jpos"])   # (T, 2)
+    ax.plot(steps, np.degrees(jpos[:, 0]), label="hip (joint_0)",  color="tab:purple")
+    ax.plot(steps, np.degrees(jpos[:, 1]), label="knee (joint_1)", color="tab:red")
+    ax.axhline( 120, color="gray", lw=0.5, ls=":")
+    ax.axhline(-120, color="gray", lw=0.5, ls=":")
+    ax.set_ylabel("Joint angle (°)")
+    ax.legend(loc="upper left"); ax.grid(True, alpha=0.3)
+
+    # ── Joint velocities (hip & knee) ─────────────────────────────────────
+    ax = axes[3]
+    jvel = np.array(log["jvel"])   # (T, 2)
+    ax.plot(steps, np.degrees(jvel[:, 0]), label="hip vel (joint_0)",  color="tab:purple")
+    ax.plot(steps, np.degrees(jvel[:, 1]), label="knee vel (joint_1)", color="tab:red")
+    ax.set_ylabel("Joint velocity (°/s)")
+    ax.legend(loc="upper left"); ax.grid(True, alpha=0.3)
+
+
+    # ── Joint torques ────────────────────────────────────────────────────
+    ax = axes[4]
+    torque = np.array(log["torque"])   # (T, 2)
+    ax.plot(steps, torque[:, 0], label="hip torque (mtr_0)",  color="tab:purple")
+    ax.plot(steps, torque[:, 1], label="knee torque (mtr_1)", color="tab:red")
+    ax.axhline( 60.0, color="gray", lw=1.0, ls="--", label="+peak (60 N·m)")
+    ax.axhline(-60.0, color="gray", lw=1.0, ls="--")
+    ax.axhline( 20.0, color="orange", lw=0.8, ls=":", label="+rated (20 N·m)")
+    ax.axhline(-20.0, color="orange", lw=0.8, ls=":")
+    ax.set_ylabel("Torque (N·m)")
+    ax.set_xlabel("Time (s)")
+    ax.legend(loc="upper left"); ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    print(f"  📊 Rollout plot → {out_path}")
 
 def render_one(
     xml_path  : str,
@@ -83,8 +189,12 @@ def render_one(
     mj_data  = mujoco.MjData(mj_model)
     renderer = mujoco.Renderer(mj_model, height, width)
 
-    obs, _ = wrapped.reset()
+    # MjlabVecEnvWrapper has no reset() — call inner env and convert
+    obs_dict, _ = env.reset()
+    obs = wrapped._to_tensordict(obs_dict, device)
     frames = []
+    # Data log for rollout plot
+    log = {"vx": [], "vz": [], "z_disp": [], "jpos": [], "jvel": [], "torque": []}
 
     # Build camera: MjvCamera object for track_cam (guaranteed tracking),
     # or pass the string name for any XML-defined camera (e.g. side_cam)
@@ -109,9 +219,28 @@ def render_one(
             jvel  = np.array(robot.data.joint_vel[0].cpu())
             mj_data.qpos[:len(jpos)] = jpos
             mj_data.qvel[:len(jvel)] = jvel
+            # Set ctrl so actuator_force is populated by mj_forward
+            # action shape: (1, 2) → joint_0, joint_1 target positions
+            _ctrl = action[0].cpu().numpy()
+            mj_data.ctrl[:len(_ctrl)] = _ctrl
             mujoco.mj_forward(mj_model, mj_data)
             renderer.update_scene(mj_data, camera=mjv_cam)
-            frames.append(renderer.render())
+            raw_frame = renderer.render()
+            # Read current vx and z_disp from live sim state
+            robot  = env.scene.entities["robot"]
+            _jpos  = robot.data.joint_pos[0].cpu()
+            _jvel  = robot.data.joint_vel[0].cpu()
+            _vx    = float(_jvel[0])
+            _zdisp = float(_jpos[1])
+            log["vx"].append(_vx)
+            log["vz"].append(float(_jvel[1]))
+            log["z_disp"].append(_zdisp)
+            log["jpos"].append([float(_jpos[2]), float(_jpos[3])])
+            log["jvel"].append([float(_jvel[2]), float(_jvel[3])])
+            # actuator_force = actual output torque after forcerange clamp
+            log["torque"].append([float(mj_data.actuator_force[0]),
+                                  float(mj_data.actuator_force[1])])
+            frames.append(_draw_overlay(raw_frame, _vx, _zdisp, step))
 
             if dones[0]:
                 print(f"  Episode ended at step {step+1}")
@@ -121,8 +250,12 @@ def render_one(
     env.close()
 
     fps = 1.0 / (mj_model.opt.timestep * env.cfg.decimation)
+    dt  = mj_model.opt.timestep * env.cfg.decimation
     media.write_video(out_path, frames, fps=fps)
     print(f"  ✅ Saved {len(frames)} frames @ {fps:.0f} fps → {out_path}")
+    # Save rollout diagnostics plot
+    plot_path = out_path.replace(".mp4", "_diagnostics.png")
+    plot_rollout(log, plot_path, dt)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

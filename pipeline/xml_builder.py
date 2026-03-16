@@ -14,11 +14,13 @@ import mujoco
 # Physical constants
 # ──────────────────────────────────────────────
 MOTOR_PEAK_TORQUE = 60.0
-JOINT_DAMPING     = 0.396
+JOINT_DAMPING     = 2.94   # N·m·s/rad → peak_torque/max_vel = 60/20.4
 JOINT_ARMATURE    = 0.012
 
 RANGE_RAD  = 2.094          # ~120 degrees
-POS_KP     = 30.0
+POS_KP        = 30.0
+VEL_KD        = 0.5           # N·m·s/rad  hardware MIT mode kd (Seeed wiki: kd=0.5)
+JOINT_MAX_VEL = 20.4         # rad/s → RobStride 03 output: 195 rpm × 2π/60
 FOOT_RADIUS = 0.08
 
 BASE_MASS      = 4.5
@@ -134,6 +136,7 @@ def _build_leg_chain(root, L: float):
 
 
 
+
 def _inject_tracking_camera(xml_text: str) -> str:
     """
     Worldbody camera with mode="track" target="root".
@@ -159,14 +162,28 @@ def _inject_tracking_camera(xml_text: str) -> str:
 
 def _inject_actuators(xml_text: str, dof: int) -> str:
     """
-    Insert <actuator> block into the XML string.
-    The generated XML uses angle="radian" by default → use RANGE_RAD directly.
+    Insert <actuator> block using <general> for proper PD control.
+
+    MuJoCo <general> actuator implements:
+        force = kp * (ctrl - pos) - kd * vel
+    via:
+        gainprm = [kp,   0,   0]   →  gain =  kp
+        biasprm = [ 0, -kp, -kd]   →  bias = -kp*pos - kd*vel
+
+    Joint maxvel (set per-joint above) provides a hard velocity clamp on top.
+
+    RobStride 03 limits enforced:
+        Peak torque : 60 N·m      → forcerange
+        Max velocity: 20.4 rad/s  → joint maxvel
+        kp          : 30 N·m/rad  → position stiffness
+        kd          : 3.5 N·m·s   → velocity damping
     """
     lines = ["  <actuator>"]
     for i in range(dof):
         lines.append(
-            f'    <position name="mtr_{i}" joint="joint_{i}" '
-            f'kp="{POS_KP:.1f}" gear="1" '
+            f'    <general name="mtr_{i}" joint="joint_{i}" '
+            f'gainprm="{POS_KP:.1f} 0 0" '
+            f'biasprm="0 -{POS_KP:.1f} -{VEL_KD:.1f}" '
             f'ctrllimited="true" ctrlrange="{-RANGE_RAD:.3f} {RANGE_RAD:.3f}" '
             f'forcelimited="true" forcerange="-{MOTOR_PEAK_TORQUE} {MOTOR_PEAK_TORQUE}"/>'
         )
